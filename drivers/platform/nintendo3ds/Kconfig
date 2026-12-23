@@ -63,7 +63,6 @@ config CTR_TSC_TOUCH
 	select FB
 	select FRAMEBUFFER_CONSOLE
 	select FONTS
-	select FONT_10x18
 	default y
 	help
 	  TODO
