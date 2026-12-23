@@ -12,6 +12,7 @@
 #define pr_fmt(fmt)	DRIVER_NAME ": " fmt
 
 #include <linux/of.h>
+#include <linux/ctype.h>
 #include <linux/delay.h>
 #include <linux/input.h>
 #include <linux/module.h>
@@ -22,10 +23,10 @@
 #include <linux/font.h>
 #include <asm/io.h>
 
-#define HIGHLIGHT_COLOR 0xFF0000
-#define COLOR_BLACK		0x000000
-#define COLOR_WHITE		0xFFFFFF
+#include "vkb_font.h"
+
 void nintendo3ds_bottom_lcd_clear_screen(unsigned int color);
+void nintendo3ds_bottom_lcd_draw_fillrect(int x, int y, int w, int h, unsigned int color);
 int nintendo3ds_bottom_lcd_draw_text(const struct font_desc *font, int x, int y, unsigned int fgcolor, unsigned int bgcolor, const char *text);
 
 #define POLL_INTERVAL_DEFAULT		33 /* ~30fps */
@@ -33,26 +34,122 @@ int nintendo3ds_bottom_lcd_draw_text(const struct font_desc *font, int x, int y,
 #define CIRCLE_PAD_THRESHOLD		150
 #define CIRCLE_PAD_FACTOR		150
 
-#define VKB_ROWS (8)
-#define VKB_COLS (14)
-
-
-#define LEFT_SHIFTED  BIT(0)
-#define RIGHT_SHIFTED BIT(1)
+#define SCREEN_WIDTH			320
+#define SCREEN_HEIGHT			240
 
 #define TOUCH_REG(reg)	((0x67 << 7) | (reg)) /* bank 67h, register xxh */
 #define TOUCH_FIFO_REG	((0xFB << 7) | 0x01) /* bank FBh, register 01h */
 
-struct vkb_ctx_t {
-	const struct font_desc *font;
-	unsigned int key_locked[VKB_ROWS][VKB_COLS / sizeof(int) + 1];
-	unsigned int x_offsets[VKB_ROWS][VKB_COLS];
-	unsigned char x_sizes[VKB_ROWS][VKB_COLS];
-	unsigned char last_key;
-	bool locked_key;
-	int held_row;
-	int held_col;
-	char shifted;
+/*
+ * Virtual keyboard
+ *
+ * The full-size key grid without dead zones and the one-tap modifiers
+ * follow the design of the on-screen keyboard in Angband's Nintendo port.
+ *
+ * Key widths are in units of VKB_UNIT pixels, and each row is
+ * VKB_ROW_UNITS wide. A touch in the margin selects the nearest key.
+ *
+ * The size key switches the row height between the small and the large
+ * keyboard. It does not send a key code, and it does not release the
+ * one-shot modifiers.
+ */
+#define VKB_UNIT		10
+#define VKB_ROWS		7
+#define VKB_ROW_UNITS		30
+#define VKB_ROW_HEIGHT_SMALL	20
+#define VKB_ROW_HEIGHT_LARGE	32
+#define VKB_MARGIN_X		((SCREEN_WIDTH - VKB_ROW_UNITS * VKB_UNIT) / 2)
+#define VKB_MARGIN_Y(vkb)	((SCREEN_HEIGHT - VKB_ROWS * (vkb)->row_height) / 2)
+
+#define VKB_KEY_SIZE		KEY_RESERVED /* the size key, see above */
+
+#define VKB_LABEL_PADDING	5 /* outer keys only, other labels are centered */
+
+#define VKB_REPEAT_DELAY	500 /* ms */
+#define VKB_REPEAT_PERIOD	66 /* ms */
+
+#define VKB_COLOR_BLACK		0x000000
+#define VKB_COLOR_WHITE		0xFFFFFF
+
+struct vkb_key {
+	u8 row;
+	u8 width;
+	u8 code;
+	const char *label;
+	const char *shifted; /* NULL if shift does not change the label */
+};
+
+static const struct vkb_key vkb_keys[] = {
+	{0, 4, KEY_INSERT, "Ins"}, {0, 4, KEY_HOME, "Home"},
+	{0, 4, KEY_END, "End"}, {0, 3, KEY_PAGEUP, "PgUp"},
+	{0, 3, KEY_PAGEDOWN, "PgDn"}, {0, 3, KEY_LEFT, "\x1b"},
+	{0, 3, KEY_DOWN, "\x19"}, {0, 3, KEY_UP, "\x18"},
+	{0, 3, KEY_RIGHT, "\x1a"},
+
+	{1, 3, KEY_ESC, "Esc"}, {1, 2, KEY_F1, "F1"},
+	{1, 2, KEY_F2, "F2"}, {1, 2, KEY_F3, "F3"},
+	{1, 2, KEY_F4, "F4"}, {1, 2, KEY_F5, "F5"},
+	{1, 2, KEY_F6, "F6"}, {1, 2, KEY_F7, "F7"},
+	{1, 2, KEY_F8, "F8"}, {1, 2, KEY_F9, "F9"},
+	{1, 2, KEY_F10, "F10"}, {1, 2, KEY_F11, "F11"},
+	{1, 2, KEY_F12, "F12"}, {1, 3, KEY_DELETE, "Del"},
+
+	{2, 2, KEY_GRAVE, "`", "~"}, {2, 2, KEY_1, "1", "!"},
+	{2, 2, KEY_2, "2", "@"}, {2, 2, KEY_3, "3", "#"},
+	{2, 2, KEY_4, "4", "$"}, {2, 2, KEY_5, "5", "%"},
+	{2, 2, KEY_6, "6", "^"}, {2, 2, KEY_7, "7", "&"},
+	{2, 2, KEY_8, "8", "*"}, {2, 2, KEY_9, "9", "("},
+	{2, 2, KEY_0, "0", ")"}, {2, 2, KEY_MINUS, "-", "_"},
+	{2, 2, KEY_EQUAL, "=", "+"}, {2, 4, KEY_BACKSPACE, "Bksp"},
+
+	{3, 3, KEY_TAB, "Tab"}, {3, 2, KEY_Q, "q", "Q"},
+	{3, 2, KEY_W, "w", "W"}, {3, 2, KEY_E, "e", "E"},
+	{3, 2, KEY_R, "r", "R"}, {3, 2, KEY_T, "t", "T"},
+	{3, 2, KEY_Y, "y", "Y"}, {3, 2, KEY_U, "u", "U"},
+	{3, 2, KEY_I, "i", "I"}, {3, 2, KEY_O, "o", "O"},
+	{3, 2, KEY_P, "p", "P"}, {3, 2, KEY_LEFTBRACE, "[", "{"},
+	{3, 2, KEY_RIGHTBRACE, "]", "}"}, {3, 3, KEY_BACKSLASH, "\\", "|"},
+
+	{4, 4, KEY_CAPSLOCK, "Caps"}, {4, 2, KEY_A, "a", "A"},
+	{4, 2, KEY_S, "s", "S"}, {4, 2, KEY_D, "d", "D"},
+	{4, 2, KEY_F, "f", "F"}, {4, 2, KEY_G, "g", "G"},
+	{4, 2, KEY_H, "h", "H"}, {4, 2, KEY_J, "j", "J"},
+	{4, 2, KEY_K, "k", "K"}, {4, 2, KEY_L, "l", "L"},
+	{4, 2, KEY_SEMICOLON, ";", ":"}, {4, 2, KEY_APOSTROPHE, "'", "\""},
+	{4, 4, KEY_ENTER, "Enter"},
+
+	{5, 5, KEY_LEFTSHIFT, "Shift"}, {5, 2, KEY_Z, "z", "Z"},
+	{5, 2, KEY_X, "x", "X"}, {5, 2, KEY_C, "c", "C"},
+	{5, 2, KEY_V, "v", "V"}, {5, 2, KEY_B, "b", "B"},
+	{5, 2, KEY_N, "n", "N"}, {5, 2, KEY_M, "m", "M"},
+	{5, 2, KEY_COMMA, ",", "<"}, {5, 2, KEY_DOT, ".", ">"},
+	{5, 2, KEY_SLASH, "/", "?"}, {5, 5, KEY_RIGHTSHIFT, "Shift"},
+
+	{6, 4, KEY_LEFTCTRL, "Ctrl"}, {6, 3, KEY_LEFTMETA, "Meta"},
+	{6, 3, KEY_LEFTALT, "Alt"}, {6, 7, KEY_SPACE, ""},
+	{6, 3, VKB_KEY_SIZE, "Size"}, {6, 3, KEY_RIGHTALT, "Alt"},
+	{6, 3, KEY_RIGHTMETA, "Meta"}, {6, 4, KEY_RIGHTCTRL, "Ctrl"},
+};
+
+#define VKB_NUM_KEYS	ARRAY_SIZE(vkb_keys)
+#define VKB_NO_KEY	(-1)
+
+/* Each tap on a modifier selects the next state */
+enum vkb_mod_state {
+	VKB_MOD_OFF,
+	VKB_MOD_ONESHOT, /* released together with the next key */
+	VKB_MOD_LOCKED, /* released by the next tap on the modifier */
+	VKB_MOD_NUM_STATES,
+};
+
+struct vkb_ctx {
+	u16 x[VKB_NUM_KEYS];
+	u8 mods[VKB_NUM_KEYS]; /* enum vkb_mod_state, modifiers only */
+	bool shifted;
+	bool caps;
+	int row_height; /* VKB_ROW_HEIGHT_SMALL or VKB_ROW_HEIGHT_LARGE */
+	int held; /* index of the pressed key, or VKB_NO_KEY */
+	unsigned long next_repeat;
 };
 
 struct touch_hid {
@@ -60,8 +157,7 @@ struct touch_hid {
 	struct regmap *map;
 	struct input_dev *input_dev;
 
-	struct vkb_ctx_t vkb;
-	unsigned long touch_jiffies;
+	struct vkb_ctx vkb;
 	bool pendown;
 };
 
@@ -70,110 +166,259 @@ struct touch_fifo_data {
 	u16 cpad[2][8];
 } __packed;
 
-/* VKB stuff */
-static const char *vkb_map_normal[VKB_ROWS][VKB_COLS] = {
-	{"Psc", "SLk", "Ps", "Ins", "Del", "Hom", "End", "PU", "PD", NULL, NULL, NULL, NULL, NULL},
-	{" Esc ", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", NULL},
-	{" ` ", "1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "-", "=", "BaSp"},
-	{"Tab ", "q", "w", "e", "r", "t", "y", "u", "i", "o", "p", "[", "]", " \\ "},
-	{"Caps ", "a", "s", "d", "f", "g", "h", "j", "k", "l", ";", "'", "Entr", NULL},
-	{"LShif ", "z", "x", "c", "v", "b", "n", "m", ",", ".", "/", "RShif", NULL, NULL},
-	{"Ctrl ", "M", "Alt", "Space", "Alt", "M", "Mnu", "Ctrl", NULL, NULL, NULL, NULL, NULL, NULL}
-};
-static const char *vkb_map_shift[VKB_ROWS][VKB_COLS] = {
-	{"Psc", "SLk", "Ps", "Ins", "Del", "Hom", "End", "PU", "PD", NULL, NULL, NULL, NULL, NULL},
-	{"Esc  ", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", NULL},
-	{"`  ", "!", "@", "#", "$", "%", "^", "&", "*", "(", ")", "_", "+", "BaSp"},
-	{"Tab ", "Q", "W", "E", "R", "T", "Y", "U", "I", "O", "P", "{", "}", "  |"},
-	{"Caps ", "A", "S", "D", "F", "G", "H", "J", "K", "L", ":", "\"", "Entr", NULL},
-	{"LShif ", "Z", "X", "C", "V", "B", "N", "M", "<", ">", "?", "RShif", NULL, NULL},
-	{"Ctrl ", "M", "Alt", "Space", "Alt", "M", "Mnu", "Ctrl", NULL, NULL, NULL, NULL, NULL, NULL}
-};
-static const char vkb_map_keys[VKB_ROWS][VKB_COLS] = {
-	{KEY_SYSRQ, KEY_SCROLLLOCK, KEY_PAUSE, KEY_INSERT, KEY_DELETE, KEY_HOME, KEY_END, KEY_PAGEUP, KEY_PAGEDOWN, 0, 0, 0, 0, 0},
-	{KEY_ESC, KEY_F1, KEY_F2, KEY_F3, KEY_F4, KEY_F5, KEY_F6, KEY_F7, KEY_F8, KEY_F9, KEY_F10, KEY_F11, KEY_F12, 0},
-	{KEY_GRAVE, KEY_1, KEY_2, KEY_3, KEY_4, KEY_5, KEY_6, KEY_7, KEY_8, KEY_9, KEY_0, KEY_MINUS, KEY_EQUAL, KEY_BACKSPACE},
-	{KEY_TAB, KEY_Q, KEY_W, KEY_E, KEY_R, KEY_T, KEY_Y, KEY_U, KEY_I, KEY_O, KEY_P, KEY_LEFTBRACE, KEY_RIGHTBRACE, KEY_BACKSLASH},
-	{KEY_CAPSLOCK, KEY_A, KEY_S, KEY_D, KEY_F, KEY_G, KEY_H, KEY_J, KEY_K, KEY_L, KEY_SEMICOLON, KEY_APOSTROPHE, KEY_ENTER, 0},
-	{KEY_LEFTSHIFT, KEY_Z, KEY_X, KEY_C, KEY_V, KEY_B, KEY_N, KEY_M, KEY_COMMA, KEY_DOT, KEY_SLASH, KEY_RIGHTSHIFT, 0, 0},
-	{KEY_LEFTCTRL, KEY_LEFTMETA, KEY_LEFTALT, KEY_SPACE, KEY_RIGHTALT, KEY_RIGHTMETA, KEY_MENU, KEY_RIGHTCTRL, 0, 0, 0, 0, 0, 0}
-};
+static bool vkb_is_modifier(int key)
+{
+	switch (vkb_keys[key].code) {
+	case KEY_LEFTSHIFT:
+	case KEY_RIGHTSHIFT:
+	case KEY_LEFTCTRL:
+	case KEY_RIGHTCTRL:
+	case KEY_LEFTALT:
+	case KEY_RIGHTALT:
+	case KEY_LEFTMETA:
+	case KEY_RIGHTMETA:
+		return true;
+	default:
+		return false;
+	}
+}
 
-static void vkb_draw_key(const struct vkb_ctx_t *vkb, int row, int col) {
-	unsigned int color;
+static const char *vkb_label(const struct vkb_ctx *vkb, int key)
+{
+	const struct vkb_key *k = &vkb_keys[key];
+	bool shifted = vkb->shifted;
 
-	if(vkb->key_locked[row][col / sizeof(int)] & BIT(col % sizeof(int)))
-		color = HIGHLIGHT_COLOR;
+	if (!k->shifted)
+		return k->label;
+
+	/* caps lock inverts shift, but only for letters */
+	if (vkb->caps && isalpha(k->label[0]))
+		shifted = !shifted;
+
+	return shifted ? k->shifted : k->label;
+}
+
+static bool vkb_is_first_in_row(int key)
+{
+	return key == 0 || vkb_keys[key].row != vkb_keys[key - 1].row;
+}
+
+static bool vkb_is_last_in_row(int key)
+{
+	return key == VKB_NUM_KEYS - 1 ||
+	       vkb_keys[key].row != vkb_keys[key + 1].row;
+}
+
+static void vkb_draw_label(const struct vkb_ctx *vkb, int key,
+			   unsigned int fg, unsigned int bg)
+{
+	const struct vkb_key *k = &vkb_keys[key];
+	const char *label = vkb_label(vkb, key);
+	int space = k->width * VKB_UNIT - (int)(strlen(label) * vkb_font.width);
+	int x = vkb->x[key];
+	int y;
+
+	/*
+	 * Align the labels along the left and right edges of the keyboard,
+	 * except for the right arrow, which has to match the other arrows.
+	 */
+	if (vkb_is_first_in_row(key))
+		x += VKB_LABEL_PADDING;
+	else if (vkb_is_last_in_row(key) && k->code != KEY_RIGHT)
+		x += space - VKB_LABEL_PADDING;
 	else
-		color = COLOR_WHITE;
+		x += space / 2;
 
-	if(vkb->shifted) {
-		if(vkb_map_shift[row][col]) {
-			if (row == 1 || row == 6 || vkb_map_normal[row][col][1] != '\0')
-				nintendo3ds_bottom_lcd_draw_text(vkb->font, vkb->x_offsets[row][col], row * vkb->font->height * 2, COLOR_BLACK, color,
-						                               vkb_map_shift[row][col]);
-			else
-				nintendo3ds_bottom_lcd_draw_text(vkb->font, vkb->x_offsets[row][col], row * vkb->font->height * 2, color, COLOR_BLACK, 
-						                               vkb_map_shift[row][col]);
-		}
-	} else {
-		if(vkb_map_normal[row][col]) {
-			if (row == 1 || row == 6 || vkb_map_normal[row][col][1] != '\0')
-				nintendo3ds_bottom_lcd_draw_text(vkb->font, vkb->x_offsets[row][col], row * vkb->font->height * 2, COLOR_BLACK, color,
-						                               vkb_map_normal[row][col]);
-			else
-				nintendo3ds_bottom_lcd_draw_text(vkb->font, vkb->x_offsets[row][col], row * vkb->font->height * 2, color, COLOR_BLACK, 
-						                               vkb_map_normal[row][col]);
-		}
-	}
+	y = VKB_MARGIN_Y(vkb) + k->row * vkb->row_height +
+	    (vkb->row_height - (int)vkb_font.height) / 2;
+
+	nintendo3ds_bottom_lcd_draw_text(&vkb_font, x, y, fg, bg, label);
 }
 
-static void vkb_draw_bottom_lcd(const struct vkb_ctx_t *vkb)
+/*
+ * Keys are white on black. Active keys (pressed, caps lock or one-shot) are
+ * inverted, and locked modifiers also have a frame inside the key.
+ */
+static void vkb_draw_key(const struct vkb_ctx *vkb, int key)
 {
-	int i, j;
+	const struct vkb_key *k = &vkb_keys[key];
+	bool active = vkb->mods[key] != VKB_MOD_OFF || vkb->held == key ||
+		      (k->code == KEY_CAPSLOCK && vkb->caps);
+	unsigned int fg = active ? VKB_COLOR_BLACK : VKB_COLOR_WHITE;
+	unsigned int bg = active ? VKB_COLOR_WHITE : VKB_COLOR_BLACK;
+	int x = vkb->x[key];
+	int y = VKB_MARGIN_Y(vkb) + k->row * vkb->row_height;
+	/* the last line and column belong to the outline, see vkb_init() */
+	int w = k->width * VKB_UNIT - 1;
+	int h = vkb->row_height - 1;
 
-	for (j = 0; j < VKB_ROWS; j++) {
-		for (i = 0; i < VKB_COLS; i++) {
-			vkb_draw_key(vkb, j, i);
-		}
+	nintendo3ds_bottom_lcd_draw_fillrect(x, y, w, h, bg);
+	if (vkb->mods[key] == VKB_MOD_LOCKED) {
+		nintendo3ds_bottom_lcd_draw_fillrect(x + 2, y + 2, w - 4, h - 4, fg);
+		nintendo3ds_bottom_lcd_draw_fillrect(x + 3, y + 3, w - 6, h - 6, bg);
 	}
+	vkb_draw_label(vkb, key, fg, bg);
 }
 
-static int vkb_init(struct vkb_ctx_t *vkb)
+/* Redraw only the labels that shift or caps lock can change, drawing is slow */
+static void vkb_update_labels(const struct vkb_ctx *vkb)
 {
-	int x, i, j;
+	int i;
 
-	vkb->font = find_font("10x18");
-	vkb->last_key = 0;
-	vkb->locked_key = false;
-	vkb->shifted = false;
-
-	for(j = 0; j < VKB_ROWS; j++) {
-		x = 0;
-		for(i = 0; i < VKB_COLS; i++) {
-			if (!vkb_map_normal[j][i]) {
-				vkb->x_sizes[j][i] = 0;
-				vkb->x_offsets[j][i] = 0;
-				continue;
-			}
-			vkb->x_offsets[j][i] = x;
-			vkb->x_sizes[j][i] = strlen(vkb_map_normal[j][i]) * vkb->font->width;
-			x = x + vkb->x_sizes[j][i] + vkb->font->width;
-		}
+	for (i = 0; i < VKB_NUM_KEYS; i++) {
+		if (vkb_keys[i].shifted && i != vkb->held)
+			vkb_draw_label(vkb, i, VKB_COLOR_WHITE, VKB_COLOR_BLACK);
 	}
-
-	for(j = 0; j < VKB_ROWS; j++) {
-		for(i = 0; i < VKB_COLS / sizeof(int) + 1; i++) {
-			vkb->key_locked[j][i] = 0;
-		}
-	}
-
-	nintendo3ds_bottom_lcd_clear_screen(COLOR_BLACK);
-	vkb_draw_bottom_lcd(vkb);
-
-	return 0;
 }
-/* End VKB stuff */
+
+static void vkb_update_shift(struct vkb_ctx *vkb)
+{
+	bool shifted = false;
+	int i;
+
+	for (i = 0; i < VKB_NUM_KEYS; i++) {
+		if (vkb->mods[i] != VKB_MOD_OFF &&
+		    (vkb_keys[i].code == KEY_LEFTSHIFT ||
+		     vkb_keys[i].code == KEY_RIGHTSHIFT))
+			shifted = true;
+	}
+
+	if (shifted != vkb->shifted) {
+		vkb->shifted = shifted;
+		vkb_update_labels(vkb);
+	}
+}
+
+static void vkb_draw_all(const struct vkb_ctx *vkb)
+{
+	int i;
+
+	nintendo3ds_bottom_lcd_clear_screen(VKB_COLOR_BLACK);
+
+	/* the keys leave one pixel lines of this visible, as their outlines */
+	nintendo3ds_bottom_lcd_draw_fillrect(VKB_MARGIN_X - 1, VKB_MARGIN_Y(vkb) - 1,
+					     VKB_ROW_UNITS * VKB_UNIT + 1,
+					     VKB_ROWS * vkb->row_height + 1,
+					     VKB_COLOR_WHITE);
+
+	for (i = 0; i < VKB_NUM_KEYS; i++)
+		vkb_draw_key(vkb, i);
+}
+
+static int vkb_find_key(const struct vkb_ctx *vkb, int x, int y)
+{
+	int i, row;
+
+	x = clamp(x, VKB_MARGIN_X, SCREEN_WIDTH - VKB_MARGIN_X - 1);
+	y = clamp(y, VKB_MARGIN_Y(vkb), SCREEN_HEIGHT - VKB_MARGIN_Y(vkb) - 1);
+	row = (y - VKB_MARGIN_Y(vkb)) / vkb->row_height;
+
+	for (i = 0; i < VKB_NUM_KEYS; i++) {
+		if (vkb_keys[i].row == row && x >= vkb->x[i] &&
+		    x < vkb->x[i] + vkb_keys[i].width * VKB_UNIT)
+			return i;
+	}
+
+	return VKB_NO_KEY;
+}
+
+static void vkb_press(struct vkb_ctx *vkb, struct input_dev *input, int x, int y)
+{
+	int key = vkb_find_key(vkb, x, y);
+
+	if (key == VKB_NO_KEY)
+		return;
+
+	if (vkb_keys[key].code == VKB_KEY_SIZE) {
+		vkb->row_height = vkb->row_height == VKB_ROW_HEIGHT_SMALL ?
+				  VKB_ROW_HEIGHT_LARGE : VKB_ROW_HEIGHT_SMALL;
+		vkb_draw_all(vkb);
+		return;
+	}
+
+	if (vkb_is_modifier(key)) {
+		vkb->mods[key] = (vkb->mods[key] + 1) % VKB_MOD_NUM_STATES;
+		input_report_key(input, vkb_keys[key].code,
+				 vkb->mods[key] != VKB_MOD_OFF);
+		input_sync(input);
+
+		vkb_draw_key(vkb, key);
+		vkb_update_shift(vkb);
+		return;
+	}
+
+	input_report_key(input, vkb_keys[key].code, 1);
+	input_sync(input);
+
+	vkb->held = key;
+	vkb->next_repeat = jiffies + msecs_to_jiffies(input->rep[REP_DELAY]);
+
+	if (vkb_keys[key].code == KEY_CAPSLOCK) {
+		vkb->caps = !vkb->caps;
+		vkb_update_labels(vkb);
+	}
+
+	vkb_draw_key(vkb, key);
+}
+
+static void vkb_hold(struct vkb_ctx *vkb, struct input_dev *input)
+{
+	if (vkb->held == VKB_NO_KEY ||
+	    vkb_keys[vkb->held].code == KEY_CAPSLOCK ||
+	    !input->rep[REP_PERIOD] ||
+	    time_before(jiffies, vkb->next_repeat))
+		return;
+
+	input_event(input, EV_KEY, vkb_keys[vkb->held].code, 2);
+	input_sync(input);
+
+	vkb->next_repeat += msecs_to_jiffies(input->rep[REP_PERIOD]);
+	if (time_before(vkb->next_repeat, jiffies))
+		vkb->next_repeat = jiffies;
+}
+
+static void vkb_release(struct vkb_ctx *vkb, struct input_dev *input)
+{
+	int i, key = vkb->held;
+
+	if (key == VKB_NO_KEY)
+		return;
+
+	vkb->held = VKB_NO_KEY;
+	input_report_key(input, vkb_keys[key].code, 0);
+	input_sync(input);
+
+	for (i = 0; i < VKB_NUM_KEYS; i++) {
+		if (vkb->mods[i] != VKB_MOD_ONESHOT)
+			continue;
+
+		vkb->mods[i] = VKB_MOD_OFF;
+		input_report_key(input, vkb_keys[i].code, 0);
+		vkb_draw_key(vkb, i);
+	}
+	input_sync(input);
+
+	vkb_draw_key(vkb, key);
+	vkb_update_shift(vkb);
+}
+
+static void vkb_init(struct vkb_ctx *vkb)
+{
+	int i, x = 0;
+
+	vkb->held = VKB_NO_KEY;
+	vkb->row_height = VKB_ROW_HEIGHT_LARGE;
+
+	for (i = 0; i < VKB_NUM_KEYS; i++) {
+		if (vkb_is_first_in_row(i))
+			x = VKB_MARGIN_X;
+
+		vkb->x[i] = x;
+		x += vkb_keys[i].width * VKB_UNIT;
+	}
+
+	vkb_draw_all(vkb);
+}
 
 static int touch_initialize(struct regmap *map)
 {
@@ -233,18 +478,16 @@ static int touch_request_data(struct regmap *map, u8 *buffer)
 static void touch_input_poll(struct input_dev *input)
 {
 	struct touch_hid *touch_hid = input_get_drvdata(input);
-	struct vkb_ctx_t *vkb = &touch_hid->vkb;
+	struct vkb_ctx *vkb = &touch_hid->vkb;
 
 	u8 raw_data[0x40] __attribute__((aligned(sizeof(u32))));
 	bool pendown;
 	u16 raw_touch_x;
 	u16 raw_touch_y;
-	u16 screen_touch_x;
-	u16 screen_touch_y;
 	s16 raw_circlepad_x;
 	s16 raw_circlepad_y;
 	bool sync = false;
-	int i, j, err;
+	int err;
 
 	err = touch_request_data(touch_hid->map, raw_data);
 	if (err == -ENODATA)
@@ -277,92 +520,29 @@ static void touch_input_poll(struct input_dev *input)
 
 	pendown = !(raw_data[0] & BIT(4));
 
-	if (pendown) {
-		if(!touch_hid->pendown) {
-			raw_touch_x = le16_to_cpu((raw_data[0]  << 8) | raw_data[1]);
-			raw_touch_y = le16_to_cpu((raw_data[10] << 8) | raw_data[11]);
+	if (pendown && !touch_hid->pendown) {
+		raw_touch_x = ((raw_data[0] << 8) | raw_data[1]) & MAX_12BIT;
+		raw_touch_y = ((raw_data[10] << 8) | raw_data[11]) & MAX_12BIT;
 
-			screen_touch_x = (u16)((u32)raw_touch_x * 320 / MAX_12BIT);
-			screen_touch_y = (u16)((u32)raw_touch_y * 240 / MAX_12BIT);
-
-			for(j = 0; j < VKB_ROWS; j++) {
-				for(i = 0; i < VKB_COLS; i++) {
-					if(vkb->x_sizes[j][i] > 0 &&
-					   screen_touch_x >= vkb->x_offsets[j][i] &&
-					   screen_touch_x < vkb->x_offsets[j][i] + vkb->x_sizes[j][i] &&
-					   screen_touch_y >= j * vkb->font->height * 2 &&
-					   screen_touch_y < (j + 1) * vkb->font->height * 2) {
-						touch_hid->pendown = true;
-
-						touch_hid->touch_jiffies = jiffies;
-
-						vkb->last_key = vkb_map_keys[j][i];
-						if(vkb->key_locked[j][i / sizeof(int)] & BIT(i % sizeof(int))) {
-							vkb->key_locked[j][i / sizeof(int)] &= ~BIT(i % sizeof(int));
-							input_report_key(input, vkb->last_key, 0);
-							if(vkb->last_key == KEY_LEFTSHIFT)
-								vkb->shifted &= ~LEFT_SHIFTED;
-							else if(vkb->last_key == KEY_RIGHTSHIFT)
-								vkb->shifted &= ~RIGHT_SHIFTED;
-
-							if(vkb->shifted == 0)
-								vkb_draw_bottom_lcd(vkb);
-
-							vkb->locked_key = true;
-
-							vkb_draw_key(vkb, j, i);
-						} else {
-							input_report_key(input, vkb->last_key, 1);
-						}
-
-						vkb->held_row = j;
-						vkb->held_col = i;
-
-						sync = true;
-						i = VKB_COLS;
-						j = VKB_ROWS;
-					}
-				}
-			}
-		} else {
-			if(!vkb->locked_key && time_is_before_jiffies(touch_hid->touch_jiffies + msecs_to_jiffies(500))) {
-				vkb->key_locked[vkb->held_row][vkb->held_col / sizeof(int)] |= BIT(vkb->held_col % sizeof(int));
-				vkb->locked_key = true;
-
-				if(vkb_map_keys[vkb->held_row][vkb->held_col] == KEY_LEFTSHIFT)
-					vkb->shifted |= LEFT_SHIFTED;
-				else if(vkb_map_keys[vkb->held_row][vkb->held_col] == KEY_RIGHTSHIFT)
-					vkb->shifted |= RIGHT_SHIFTED;
-
-				if(vkb->shifted != 0)
-					vkb_draw_bottom_lcd(vkb);
-
-				vkb_draw_key(vkb, vkb->held_row, vkb->held_col);
-			}
-		}
+		vkb_press(vkb, input,
+			  raw_touch_x * SCREEN_WIDTH / (MAX_12BIT + 1),
+			  raw_touch_y * SCREEN_HEIGHT / (MAX_12BIT + 1));
+	} else if (pendown) {
+		vkb_hold(vkb, input);
 	} else {
-		touch_hid->pendown = false;
-
-		if(vkb->locked_key) {
-			vkb->locked_key = false;
-		} else {
-			if(vkb->last_key) {
-				input_report_key(input, vkb->last_key, 0);
-				sync = true;
-			}
-		}
-
-		vkb->last_key = 0;
+		vkb_release(vkb, input);
 	}
 
-	if(sync)
+	touch_hid->pendown = pendown;
+
+	if (sync)
 		input_sync(input);
 }
 
 static int touch_hid_probe(struct platform_device *pdev)
 {
 	int err;
-	int i, j;
+	int i;
 	struct device *dev;
 	struct input_dev *input;
 	struct regmap *map;
@@ -403,12 +583,18 @@ static int touch_hid_probe(struct platform_device *pdev)
 	set_bit(EV_KEY, input->evbit);
 	input_set_capability(input, EV_MSC, MSC_SCAN);
 
-	for (i = 0; i < VKB_ROWS; i++) {
-		for (j = 0; j < VKB_COLS; j++) {
-			if (vkb_map_keys[i][j])
-				set_bit(vkb_map_keys[i][j], input->keybit);
-		}
+	for (i = 0; i < VKB_NUM_KEYS; i++) {
+		if (vkb_keys[i].code != VKB_KEY_SIZE)
+			set_bit(vkb_keys[i].code, input->keybit);
 	}
+
+	/*
+	 * Setting the rates here disables the autorepeat of the input core,
+	 * which would also repeat the active modifiers. See vkb_hold().
+	 */
+	set_bit(EV_REP, input->evbit);
+	input->rep[REP_DELAY] = VKB_REPEAT_DELAY;
+	input->rep[REP_PERIOD] = VKB_REPEAT_PERIOD;
 
 	touch_hid->map = map;
 	touch_hid->input_dev = input;
@@ -431,13 +617,14 @@ static int touch_hid_probe(struct platform_device *pdev)
 
 	input_set_poll_interval(input, POLL_INTERVAL_DEFAULT);
 
+	/* polling can start as soon as the device is registered */
+	vkb_init(&touch_hid->vkb);
+
 	err = input_register_device(input);
 	if (err) {
 		pr_err("failed to register input device (%d)\n", err);
 		return err;
 	}
-
-	vkb_init(&touch_hid->vkb);
 
 	return 0;
 }
