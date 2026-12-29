@@ -322,6 +322,9 @@ static const struct font_desc *fonts[] = {
 #ifdef CONFIG_FONT_6x8
 	&font_6x8,
 #endif
+#ifdef CONFIG_FONT_ANGBAND_10x8
+	&font_angband_10x8,
+#endif
 };
 
 #define num_fonts ARRAY_SIZE(fonts)

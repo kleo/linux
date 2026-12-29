@@ -154,6 +154,7 @@ extern const struct font_desc font_10x18;
 extern const struct font_desc font_6x10;
 extern const struct font_desc font_6x8;
 extern const struct font_desc font_7x14;
+extern const struct font_desc font_angband_10x8;
 extern const struct font_desc font_acorn_8x8;
 extern const struct font_desc font_mini_4x6;
 extern const struct font_desc font_pearl_8x8;
