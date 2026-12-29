@@ -13,6 +13,7 @@ font-$(CONFIG_FONT_8x8)       += font_8x8.o
 font-$(CONFIG_FONT_8x16)      += font_8x16.o
 font-$(CONFIG_FONT_10x18)     += font_10x18.o
 font-$(CONFIG_FONT_ACORN_8x8) += font_acorn_8x8.o
+font-$(CONFIG_FONT_ANGBAND_10x8) += font_angband_10x8.o
 font-$(CONFIG_FONT_MINI_4x6)  += font_mini_4x6.o
 font-$(CONFIG_FONT_PEARL_8x8) += font_pearl_8x8.o
 font-$(CONFIG_FONT_SUN8x16)   += font_sun8x16.o
